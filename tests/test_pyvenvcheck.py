@@ -139,7 +139,7 @@ class PyVenvCheckTests(unittest.TestCase):
     # PV-T03: pyvenv.cfg valid, missing, duplicate keys, malformed line, invalid boolean, self-referential home
     def test_pv_t03_pyvenv_cfg_edge_cases(self):
         with tempfile.TemporaryDirectory(prefix="pvc-cfg-") as td:
-            base = Path(td)
+            base = Path(td).resolve()
 
             # Missing pyvenv.cfg -> assessment unknown, invalid-config or unsupported-layout -> partial exit 2
             empty_dir = base / "empty"
