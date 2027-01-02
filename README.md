@@ -9,14 +9,17 @@ Read-only single-file Python 3.11+ standard-library CLI for statically inspectin
   - Non-recursive discovery of standard PEP 405 `Lib/site-packages` plus the venv root (`prefix`, per Windows `site.getsitepackages()`) for Windows layouts, and `lib`/`lib64` `pythonX.Y[t]/site-packages` for POSIX layouts (including free-threaded `t` ABI directories and deduplicating in-root `lib64 -> lib`).
   - `.pth` text parsing selected from the target `version` (`minor`, `micro`) in `pyvenv.cfg`, not the inspector runtime. Raw executable lines are never echoed (`contentOmitted: true`).
   - Python 3.15+ `.start` startup files (PEP 829) reported presence-only (`unsupported-startup-file`, exit `2`, plus `review-required` finding) so Python 3.15+ startup files never produce a false-clean pass.
-- **POSIX interpreter symlinks**: `lstat` + `readlink` only under `bin/python*` (including free-threaded `python3.Xt`, never followed or executed).
-- **Explicit text launchers (`--launcher <rel-path>`)**: literal LF shebang checks inside the root; CRLF shebangs, `/usr/bin/env`, shell wrappers, and Windows `.exe` binaries report `unsupported-launcher` (exit `2`).
+- **POSIX interpreter symlinks**: `lstat` + `readlink` only under `bin/python*` (including free-threaded `python3.Xt`, never executed). In-root `bin/python* -> bin/python*` aliases are resolved by reading at most 8 links, so a stock `venv` interpreter chain is not reported as partial; loops and dangling aliases are reported as a missing interpreter.
+- **Startup customization modules**: `sitecustomize` / `usercustomize` source, bytecode, extension, or package entries in an inspected `site-packages` are reported presence-only (`startup.customize-module-present`, `review-required`). Their content is not analyzed.
+- **Notices**: `include-system-site-packages = true` reports `venv.system-site-packages`, because system packages are not inspected.
+- **Explicit text launchers (`--launcher <rel-path>`)**: literal LF shebang checks; a shebang pointing outside the root reports `launcher.external-interpreter-reference`; CRLF shebangs, `/usr/bin/env`, shell wrappers, and Windows `.exe` binaries report `unsupported-launcher` (exit `2`).
 
 ## Scope Boundaries and Non-Goals
 
 - Never runs `python`, `pip`, `pytest`, activation scripts, `.pth`, or `.start` files, and never imports target modules.
 - Never probes filesystem paths outside `<venv-root>`; external `home`, `.pth`, and symlink targets are reported as `outside-root-uninspected` (`unknown`).
 - In-root references that cross symlinks or reparse points are uninspected and make coverage partial. A `lib64` alias is deduplicated only when its reference is proven to reach the in-root `lib` directory without skipping a missing, non-directory, or reparse component.
+- A `lib/pythonX.Y` directory without `site-packages`, or a Windows layout without `Lib/site-packages`, is `unsupported-layout` (exit `2`).
 - No auto-repair, no global `PATH` scanning, no Conda/Poetry/uv support, and no PE `.exe` launcher parsing in v0.1.
 - Exit `0` means consistent within static scope, not proof that the environment is runnable or malware-free.
 
@@ -59,6 +62,8 @@ python -I -S -B pyvenvcheck.py --version
 - JSON is ASCII-escaped and LF-terminated; fatal errors in `--json` mode (including `internal-error`) emit a single JSON object on stdout. Text output escapes control/bidi/surrogate characters cleanly without crashing on non-UTF-8 POSIX filenames. Short writes are drained; write/flush failures return `3`. Failed output descriptors are redirected to the null sink to prevent an interpreter shutdown flush from changing the exit code.
 
 ## Static .pth Version Policy
+
+On POSIX layouts the `lib/pythonX.Y` directory name decides the minor version, because only that Python reads it. A declared minor that disagrees reports `venv.config-contradiction`. The declared patch level and the Windows layout's version cannot be verified statically, so a line that executes under any plausible variant (BOM removal, `splitlines()`, or processed dotfiles) but not under the selected one reports `pth.version-dependent-line` (`review-required`).
 
 `policyEpoch: "python-3.11-3.15-static-v1"` contains version-specific policies:
 

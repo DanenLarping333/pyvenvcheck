@@ -18,6 +18,16 @@ tool = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(tool)
 
 
+def match_lib_dir(site, version):
+    """Rename lib/python3.12 so the POSIX fixture agrees with its declared version."""
+    if IS_WIN:
+        return site
+    target = site.parent.with_name("python" + ".".join(version.split(".")[:2]))
+    if target != site.parent:
+        site.parent.rename(target)
+    return target / "site-packages"
+
+
 class ReviewRegressions(unittest.TestCase):
     def test_parent_swap_cannot_be_accepted_as_scanned_input(self):
         with tempfile.TemporaryDirectory(prefix="pvc-race-review-") as td:
@@ -73,17 +83,19 @@ class ReviewRegressions(unittest.TestCase):
     def test_pth_rules_follow_declared_target_version_not_inspector(self):
         with tempfile.TemporaryDirectory(prefix="pvc-pth-epochs-") as td:
             cases = (
-                ("3.11.8", 0, False, False),
-                ("3.12.3", 0, False, False),
-                ("3.12.4", 2, False, False),
-                ("3.13.0", 2, False, False),
-                ("3.14.0", 2, False, False),
-                ("3.15.0", 3, True, False),
+                # version, executable, strips leading, dot executable, version-dependent
+                ("3.11.8", 0, False, False, True),
+                ("3.12.3", 0, False, False, True),
+                ("3.12.4", 2, False, False, True),
+                ("3.13.0", 2, False, False, False),
+                ("3.14.0", 2, False, False, False),
+                ("3.15.0", 3, True, False, False),
             )
-            for ver, expected_exec, strips_leading, dot_included in cases:
+            for ver, expected_exec, strips_leading, dot_included, dependent in cases:
                 with self.subTest(version=ver):
                     root = Path(td) / ver
                     site = make_clean_venv(root, posix_layout=not IS_WIN)
+                    site = match_lib_dir(site, ver)
                     (root / "pyvenv.cfg").write_text(f"home = /usr/bin\nversion = {ver}\n", encoding="utf-8")
                     (site / "pkg").mkdir()
                     (site / "a.pth").write_text(" pkg\npackage\u2028import inert_review_name\n import inert_review_name\n", encoding="utf-8")
@@ -93,11 +105,14 @@ class ReviewRegressions(unittest.TestCase):
                     report = json.loads(result.stdout)
                     executable = [f for f in report["findings"] if f["ruleId"] == "pth.executable-line"]
                     self.assertEqual(len(executable), expected_exec, report)
-                    self.assertEqual(result.returncode, 0 if expected_exec == 0 else 1)
+                    flagged = any(f["ruleId"] == "pth.version-dependent-line" for f in report["findings"])
+                    if not IS_WIN:  # Windows cannot verify the minor version, so it may flag more.
+                        self.assertEqual(flagged, dependent, report)
+                    self.assertEqual(result.returncode, 1 if expected_exec or flagged else 0)
                     reference = next(r for r in report["references"] if r["kind"] == "pth-path" and r["line"] == 1)
                     self.assertEqual(reference["resolutionStatus"], "present" if strips_leading else "missing")
                     self.assertEqual(reference["relativeTarget"].split("/")[-1], "pkg" if strips_leading else " pkg")
-                    self.assertEqual(any(f["path"].endswith(".hidden.pth") for f in report["findings"]), dot_included)
+                    self.assertEqual(any(f["path"].endswith(".hidden.pth") for f in executable), dot_included)
             root = Path(td) / "unknown"
             site = make_clean_venv(root, posix_layout=not IS_WIN)
             (root / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
@@ -545,9 +560,9 @@ class R5ReviewRegressions(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="pvc-r5-dotpth-") as td:
             cases = (
                 ("3.11.7", True, 1),
-                ("3.11.8", False, 0),
+                ("3.11.8", False, 1),  # patch level is only a claim: flagged version-dependent
                 ("3.12.1", True, 1),
-                ("3.12.2", False, 0),
+                ("3.12.2", False, 1),
                 ("3.11", True, 1),
                 ("3.12", True, 2),  # 3.12 without micro also flags unsupported-layout
             )
@@ -555,6 +570,7 @@ class R5ReviewRegressions(unittest.TestCase):
                 with self.subTest(version=ver):
                     root = Path(td) / f"v-{ver}"
                     site = make_clean_venv(root, posix_layout=not IS_WIN)
+                    site = match_lib_dir(site, ver)
                     (root / "pyvenv.cfg").write_text(f"home = /usr/bin\nversion = {ver}\n", encoding="utf-8")
                     (site / ".evil.pth").write_bytes(b"import inert_dot_name\n")
                     res = run_cli(["--json", str(root)])

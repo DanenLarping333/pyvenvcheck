@@ -13,6 +13,7 @@ import os
 import re
 import stat
 import sys
+from collections import Counter
 from pathlib import Path
 
 SCHEMA_VERSION = 1
@@ -45,6 +46,9 @@ RESERVED_WIN_NAMES = frozenset(
 )
 
 PYTHON_LIB_DIR_RE = re.compile(r"^python[0-9]+(?:\.[0-9]+)?t?$")
+CUSTOMIZE_RE = re.compile(r"^(?:site|user)customize(?:\.(?:py|pyc|pyw)|(?:\.[A-Za-z0-9_-]+)*\.(?:so|pyd))?$")
+LIB_VERSION_RE = re.compile(r"^python3\.([0-9]+)t?$")
+MAX_ALIAS_HOPS = 8
 POSIX_INTERP_NAME_RE = re.compile(r"^python(?:3(?:\.[0-9]+)?t?)?$")
 BINARY_LAUNCHER_EXTS = frozenset({".exe", ".dll", ".pyd", ".com", ".so", ".dylib"})
 
@@ -803,6 +807,11 @@ class Inspector:
                         None,
                         "include-system-site-packages must be 'true' or 'false'.",
                     )
+                elif val.lower() == "true":
+                    self.add_finding(
+                        "venv.system-site-packages", "notice", "observed", "pyvenv.cfg", line_no, None,
+                        "System site-packages are enabled; their startup files are outside the inspected scope.",
+                    )
             elif key == "version":
                 match = re.fullmatch(r"3\.(11|12|13|14|15)(?:\.([0-9]+))?", val)
                 if match:
@@ -845,6 +854,40 @@ class Inspector:
             self._cfg_valid = True
         else:
             self._target_version = None
+
+    @staticmethod
+    def _dir_minor(sp_parts: list[str]) -> int | None:
+        if len(sp_parts) == 3 and sp_parts[0] in ("lib", "lib64"):
+            match = LIB_VERSION_RE.match(sp_parts[1])
+            if match:
+                return int(match.group(1))
+        return None
+
+    @staticmethod
+    def _pth_lines_legacy(text: str) -> list[str]:
+        return text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+
+    def resolve_interpreter_alias(
+        self, containment: str, rel_target: str | None, early: str | None,
+    ) -> tuple[str, str | None, str | None]:
+        """Follow in-root bin/python* -> bin/python* aliases by readlink only."""
+        seen: set[str] = set()
+        while containment == "inside-root" and early is None and rel_target:
+            parts = rel_target.split("/")
+            if len(parts) != 2 or parts[0] != "bin" or not POSIX_INTERP_NAME_RE.match(parts[1]):
+                break
+            status, _, st = self.walk_no_follow(parts)
+            if status != "symlink-skipped" or st is None or not stat.S_ISLNK(st.st_mode):
+                break
+            if rel_target in seen or len(seen) >= MAX_ALIAS_HOPS:
+                return containment, rel_target, "missing"
+            seen.add(rel_target)
+            try:
+                raw_target = self.read_link(parts)
+            except (OSError, PathProblem):
+                break
+            containment, rel_target, early = self.resolve_target_reference(raw_target, ["bin"])
+        return containment, rel_target, early
 
     def _skips_dot_pth(self) -> bool:
         """CPython skips dotfile .pth starting at 3.11.8, 3.12.2, and 3.13+ (gh-113659)."""
@@ -944,6 +987,8 @@ class Inspector:
                     self.add_issue("symlink-skipped", sp_label, f"Skipped symlink or reparse point at {sp_label}.")
                 elif sp_st in ("access-denied", "read-failed", "filesystem-changed"):
                     self.add_issue(sp_st, sp_label, f"Could not inspect {sp_label} ({sp_st}).")
+                elif self._cfg_present and self.walk_no_follow([lib_name, entry])[0] == "ok-dir":
+                    self.add_issue("unsupported-layout", sp_label, "Python library directory has no site-packages.")
 
         return found
 
@@ -955,6 +1000,10 @@ class Inspector:
         ):
             self.add_issue("unsupported-layout", None, "No supported PEP 405 site-packages directory discovered.")
             return
+        if self._cfg_present and self.layout == "windows-venv" and not any(parts for parts, _ in sp_dirs) and not any(
+            i["path"] == "Lib/site-packages" for i in self.issues
+        ):
+            self.add_issue("unsupported-layout", "Lib/site-packages", "Windows layout has no Lib/site-packages.")
         seen_startup_files = 0
 
         for sp_parts, sp_label in sp_dirs:
@@ -968,12 +1017,27 @@ class Inspector:
                 self.add_issue("read-failed", sp_label, f"Failed listing {sp_label}.")
                 continue
 
+            dir_minor = self._dir_minor(sp_parts)
+            declared = self._target_version
+            if dir_minor is not None and declared is not None and declared[0] != dir_minor:
+                self.add_finding(
+                    "venv.config-contradiction", "review-required", "observed", sp_label, None, None,
+                    "pyvenv.cfg version disagrees with the library directory version.",
+                )
+
             for name in names:
                 lower = name.lower()
+                # On Windows the venv root (empty sp_parts) is a site directory too.
+                if (sp_parts or self.layout == "windows-venv") and CUSTOMIZE_RE.match(name):
+                    rel = f"{sp_label}/{name}" if sp_parts else name
+                    self.add_finding(
+                        "startup.customize-module-present", "review-required", "observed", rel, None, None,
+                        "sitecustomize or usercustomize module present; Python may import it at startup.",
+                    )
                 if name.startswith("."):
                     if lower.endswith(".start"):
                         continue
-                    if lower.endswith(".pth") and self._skips_dot_pth():
+                    if lower.endswith(".pth") and dir_minor is not None and dir_minor >= 13:
                         continue
                 if not (name.endswith(".pth") or name.endswith(".start")):
                     continue
@@ -1033,13 +1097,16 @@ class Inspector:
             self.add_issue("unsupported-encoding", rel_label, ".pth file is not valid UTF-8.")
             return
 
-        ver = self._target_version
-        if ver is None:
+        declared = self._target_version
+        dir_minor = self._dir_minor(sp_parts)
+        if declared is None:
             self.add_issue("unsupported-layout", rel_label,
                            "Target Python version is missing or unsupported for .pth semantics.")
             minor, micro = None, None
+        elif dir_minor is not None and dir_minor != declared[0]:
+            minor, micro = dir_minor, None  # Only Python 3.<dir_minor> reads this directory.
         else:
-            minor, micro = ver
+            minor, micro = declared
 
         # The epoch covers distinct CPython policies, not the inspector's runtime.
         # 3.11.* and 3.12.0-3.12.3 iterate universal-newline text without stripping BOM.
@@ -1051,16 +1118,46 @@ class Inspector:
                 rel_label,
                 "Target Python 3.12 version omits patch level; .pth BOM and line-splitting semantics vary across 3.12.x.",
             )
-            text = text.removeprefix("\ufeff")
-            lines = text.splitlines()
-        elif minor == 11 or (minor == 12 and micro is not None and micro < 4):
-            lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        if minor == 11 or (minor == 12 and micro is not None and micro < 4):
+            lines = self._pth_lines_legacy(text)
         else:
-            text = text.removeprefix("\ufeff")
-            lines = text.splitlines()
+            lines = text.removeprefix("\ufeff").splitlines()
 
-        for line_no, raw_line in enumerate(lines, start=1):
-            line_rstripped = raw_line.strip() if minor is None or minor >= 15 else raw_line.rstrip()
+        # Rules a real interpreter could apply, given what cannot be verified from the tree.
+        modern = text.removeprefix("\ufeff").splitlines()
+        alternatives: list[list[str]] = []
+        if dir_minor is None:  # Windows layout: the declared version is unverifiable.
+            alternatives = [modern, [line.strip() for line in modern]]
+        elif dir_minor == 12:
+            alternatives = [modern]
+        elif dir_minor >= 15:
+            alternatives = [[line.strip() for line in modern]]
+
+        dot_name = rel_parts[-1].startswith(".")
+        # Dotfiles are skipped from 3.11.8/3.12.2/3.13; the patch level is only a claim.
+        dot_skipped = dot_name and self._skips_dot_pth()
+        chosen = [] if dot_skipped else [
+            (number, line.strip() if minor is None or minor >= 15 else line.rstrip())
+            for number, line in enumerate(lines, start=1)
+        ]
+        covered = Counter(line.strip() for _, line in chosen if line.startswith(("import ", "import\t")))
+        candidates = ([lines] if dot_skipped else []) + alternatives
+        for candidate in candidates:
+            remaining = covered.copy()
+            for number, line in enumerate(candidate, start=1):
+                if not line.startswith(("import ", "import\t")):
+                    continue
+                key = line.strip()
+                if remaining[key] > 0:
+                    remaining[key] -= 1
+                    continue
+                covered[key] += 1
+                self.add_finding(
+                    "pth.version-dependent-line", "review-required", "inferred", rel_label, number, None,
+                    "Line executes at startup under some CPython versions that the tree cannot rule out.",
+                )
+
+        for line_no, line_rstripped in chosen:
             if not line_rstripped.strip() or line_rstripped.startswith("#"):
                 continue
 
@@ -1164,7 +1261,8 @@ class Inspector:
                 self.add_issue("read-failed", rel_label, "Could not readlink interpreter symlink.")
                 continue
 
-            containment, rel_target, early_st = self.resolve_target_reference(raw_target, ["bin"])
+            containment, rel_target, early_st = self.resolve_interpreter_alias(
+                *self.resolve_target_reference(raw_target, ["bin"]))
             if containment == "unsafe-skipped":
                 rid = self.add_reference(fid, None, "interpreter-symlink", "unsafe-skipped", "unsafe-skipped", None)
                 self.add_finding(
@@ -1305,7 +1403,8 @@ class Inspector:
                 )
                 continue
 
-            containment, rel_target, early_st = self.resolve_target_reference(interp_path, [])
+            direct = self.resolve_target_reference(interp_path, [])
+            containment, rel_target, early_st = self.resolve_interpreter_alias(*direct)
             if containment == "unsafe-skipped":
                 rid = self.add_reference(fid, 1, "launcher-shebang", "unsafe-skipped", "unsafe-skipped", None)
                 self.add_finding(
@@ -1346,7 +1445,12 @@ class Inspector:
                             self.add_issue("unsupported-launcher", rel_label,
                                            "Launcher target identity cannot be compared with an in-root interpreter.")
             else:
-                self.add_reference(fid, 1, "launcher-shebang", "outside-root-uninspected", "unknown", None)
+                rid = self.add_reference(fid, 1, "launcher-shebang", "outside-root-uninspected", "unknown", None)
+                if direct[0] == "outside-root-uninspected":  # Not an in-root alias of the base Python.
+                    self.add_finding(
+                        "launcher.external-interpreter-reference", "review-required", "observed",
+                        rel_label, 1, rid, "Launcher shebang points outside the virtual environment.",
+                    )
 
     def run(self) -> dict[str, object]:
         self.inspect_pyvenv_cfg()
